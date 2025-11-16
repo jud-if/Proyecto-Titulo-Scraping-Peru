@@ -27,13 +27,13 @@ Este proyecto académico, busca ser útil para tener una visión acerca de las o
 ## 📸 Screenshots
 
 ### Dashboard Principal
-![Dashboard Principal](screenshots\principal.png)
+![Dashboard Principal](screenshots/principal.png)
 
 ### Proceso de Scraping
-![Scraping en Proceso](screenshots\buscando_espanol.png)
+![Scraping en Proceso](screenshots/buscando_espanol.png)
 
 ### Análisis de Resultados
-![Análisis de Resultados](screenshots\filtrado_resultados.png)
+![Análisis de Resultados](screenshots/filtrado_resultados.png)
 
 ---
 
