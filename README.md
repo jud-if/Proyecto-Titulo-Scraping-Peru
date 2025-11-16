@@ -27,13 +27,13 @@ Este proyecto académico, busca ser útil para tener una visión acerca de las o
 ## 📸 Screenshots
 
 ### Dashboard Principal
-![Dashboard Principal](screenshots/dashboard_principal.png)
+![Dashboard Principal](screenshots\principal.png)
 
 ### Proceso de Scraping
-![Scraping en Proceso](screenshots/scraping_proceso.png)
+![Scraping en Proceso](screenshots\buscando_espanol.png)
 
 ### Análisis de Resultados
-![Análisis de Resultados](screenshots/analisis_resultados.png)
+![Análisis de Resultados](screenshots\filtrado_resultados.png)
 
 ---
 
@@ -83,7 +83,7 @@ pip install -r requirements.txt
 ## 📂 Estructura del Proyecto
 
 ```
-ProyectoTítuloScrapingPeru/
+Proyecto-Titulo-Scraping-Peru/
 ├── README.md                      # Este archivo
 ├── requirements.txt               # Dependencias Python
 ├── .gitignore                     # Archivos ignorados por Git
