@@ -22,8 +22,6 @@ import shutil, tempfile
 import hashlib
 from transformers import pipeline
 import unicodedata
-from src.gui_scraper import update_progress
-from src.gui_scraper import update_language_status
 
 # ✅ AGREGAR RAÍZ AL PATH (sube 2 niveles desde src/scrapers/)
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -43,6 +41,8 @@ try:
     import src.gui_scraper as gui_scraper
     log_to_gui = gui_scraper.log_to_gui
     should_stop_scraping = gui_scraper.should_stop_scraping
+    update_progress = gui_scraper.update_progress
+    update_language_status = gui_scraper.update_language_status
     GUI_AVAILABLE = True
     print("✅ GUI detectada - logs habilitados")
 except (ImportError, AttributeError) as e:
@@ -52,6 +52,10 @@ except (ImportError, AttributeError) as e:
         print(msg)
     def should_stop_scraping():
         return False
+    def update_progress(current, total, phase):  # ← AGREGAR
+        print(f"[{current}/{total}] {phase}")
+    def update_language_status(lang, status, count=0):  # ← AGREGAR
+        print(f"{lang}: {status} ({count})")
 
 # === INICIALIZAR MODELO DE SENTIMIENTO ===
 print("Cargando modelo de sentimientos (BERT)...")
@@ -587,7 +591,7 @@ def check_for_block(driver: uc.Chrome, attraction_name: str = None) -> bool:
         # ✅ VERIFICACIÓN PRINCIPAL: ¿El nombre de la atracción está presente?
         if attraction_name:
             # Buscar el h1 principal con el nombre de la atracción
-            h1_title = selector.xpath('//h1[@data-test-target="mainH1"]//text()').get()
+            h1_title = selector.xpath('//h1[contains(@class, "biGQs")]//text()').get()
             
             if h1_title:
                 h1_title = h1_title.strip()
@@ -709,7 +713,7 @@ def handle_block(driver: uc.Chrome, USER_AGENTS: list) -> uc.Chrome:
         wait_time = random.uniform(120, 180)  # segundos
         print(f"⏳ Esperando {wait_time/60:.1f} minutos para evadir bloqueo...")
 
-        # ✅ NUEVO: Notificar a la GUI sobre la pausa
+        # Notificar a la GUI sobre la pausa
         update_progress(
             current=0,  # No importa el valor
             total=1,    # No importa el valor
@@ -794,9 +798,50 @@ def get_html(driver: uc.Chrome, url: str, USER_AGENTS: list, attraction_name: st
 
             # Verificar driver ANTES de intentar cualquier cosa
             if not is_driver_alive(driver):
-                print("⚠️ El navegador está cerrado. No se puede continuar.")
-                return "", driver
-            
+                print("🚨 El navegador está cerrado. Intentando recrear...")
+                log_to_gui("🚨 Navegador cerrado detectado. Reiniciando...", "ERROR")
+                
+                # 1. Intentar cerrar limpiamente (por si acaso)
+                try:
+                    driver.quit()
+                except:
+                    pass
+                
+                # 2. Limpiar perfiles temporales
+                cleanup_temp_profiles()
+                
+                # 3. Pausa antes de recrear
+                wait_time = random.uniform(5, 10)
+                print(f"⏳ Esperando {wait_time:.1f}s antes de recrear driver...")
+                time.sleep(wait_time)
+                        
+                # 4. Recrear driver
+                try:
+                    options = create_chrome_options(USER_AGENTS)
+                    service = Service(ChromeDriverManager().install())
+                    driver = uc.Chrome(service=service, options=options)
+                    driver.set_page_load_timeout(120)
+                    
+                    # Navegar a dominio base
+                    base_domain = "https://www.tripadvisor.es" if "tripadvisor.es" in url else "https://www.tripadvisor.com"
+                    driver.get(base_domain)
+                    time.sleep(random.uniform(3, 5))
+                    
+                    # Cargar cookies
+                    if load_cookies(driver):
+                        driver.refresh()
+                        time.sleep(random.uniform(2, 4))
+                    
+                    print("✅ Driver recreado exitosamente")
+                    log_to_gui("✅ Navegador reiniciado correctamente", "SUCCESS")
+                    
+                    # IMPORTANTE: Reintentar la navegación a la URL original
+                    # (El bucle for ya lo hará en el siguiente intento)
+                    
+                except Exception as recreate_err:
+                    print(f"❌ Error crítico al recrear driver: {recreate_err}")
+                    log_to_gui(f"❌ No se pudo recrear el navegador: {recreate_err}", "ERROR")
+                    return "", driver
             #print(f"🌐 Navegando a: {url}")
             log_to_gui(f"🌎 Navegando a: {url}", "PROGRESS")
             # Navegar a la URL
@@ -858,12 +903,12 @@ def get_html(driver: uc.Chrome, url: str, USER_AGENTS: list, attraction_name: st
                     print(f"🚨 CRASH detectado durante navegación: {nav_error}")
                     return "", driver  # Retornar inmediatamente
                 
-                # ✅ MEJORA: Timeout NO es crítico si la página ya tiene contenido
+                # Timeout NO es crítico si la página ya tiene contenido
                 if "timeout" in error_msg or "timed out" in error_msg:
                     print(f"⏰ TIMEOUT al cargar {url[:80]}... intentando recuperar contenido")
                     log_to_gui(f"⏰ TIMEOUT al cargar {url}... intentando recuperar contenido", "WARNING")
                     try:
-                        # ✅ Verificar si hay contenido útil a pesar del timeout
+                        # Verificar si hay contenido útil a pesar del timeout
                         html_content = driver.page_source
 
                         if len(html_content) > 5000:  # Si tiene suficiente HTML
@@ -945,7 +990,7 @@ def get_html(driver: uc.Chrome, url: str, USER_AGENTS: list, attraction_name: st
                 else:
                     return "", driver
 
-            # ✅ NUEVO: Crear ActionChains AQUÍ (después de verificar que todo esté OK)
+            # Crear ActionChains AQUÍ (después de verificar que todo esté OK)
             try:
                 # Verificación rápida antes de crear ActionChains
                 _ = driver.current_url
@@ -1158,7 +1203,7 @@ def idiom_reviews_exist(selector: Selector, driver: uc.Chrome, idioma: str, USER
         if target_language in idioma_filtro:
             return True
         
-        # Si está en "Todos los Idiomas", podría no haber reseñas en el idioma objetivo
+        # Si está en "Todos los Idiomas", no hay reseñas en el idioma objetivo
         if idioma_filtro in all_languages:
             print(f"⚠️ No hay reseñas en {target_language}.")
             return False
@@ -1240,7 +1285,7 @@ def scrape_reviews_paginated(region, nombre_attr, driver: uc.Chrome, url_attract
 
 
     while len(all_reviews) < desired_reviews:
-        # ✅ NUEVO: Verificar detención al inicio de cada página
+        # Verificar detención al inicio de cada página
         if should_stop_scraping():
             log_to_gui("⏹️ Scraping detenido durante paginación", "WARNING")
             return all_reviews, total_pages_scraped, driver
@@ -1263,7 +1308,7 @@ def scrape_reviews_paginated(region, nombre_attr, driver: uc.Chrome, url_attract
 
             if clear_browser_data(driver):
                 print("🧹 Caché limpiado exitosamente")
-                # ✅ NUEVO: Verificar que el driver sigue vivo después de la limpieza
+                # Verificar que el driver sigue vivo después de la limpieza
                 if not is_driver_alive(driver):
                     print("🚨 Driver murió durante limpieza de caché. Reiniciando...")
                     
@@ -1310,7 +1355,7 @@ def scrape_reviews_paginated(region, nombre_attr, driver: uc.Chrome, url_attract
             if html:
                 break  # HTML obtenido exitosamente
 
-            # ✅ NUEVO: Si falla por driver cerrado, intentar reiniciar
+            # Si falla por driver cerrado, intentar reiniciar
             if not is_driver_alive(driver):
                 print("🚨 Driver cerrado durante get_html. Intentando reiniciar...")
                 log_to_gui("🚨 Conexión cerrada. Intentando reiniciar...", "ERROR")
@@ -1320,6 +1365,7 @@ def scrape_reviews_paginated(region, nombre_attr, driver: uc.Chrome, url_attract
                     print("✅ Driver anterior cerrado")
                 except Exception as quit_err:
                     print(f"⚠️ Error al cerrar driver (ya estaba muerto): {quit_err}")
+                    pass
             
                 # Limpiar perfiles temporales
                 cleanup_temp_profiles()
@@ -1337,6 +1383,11 @@ def scrape_reviews_paginated(region, nombre_attr, driver: uc.Chrome, url_attract
                     service = Service(ChromeDriverManager().install())
                     driver = uc.Chrome(service=service, options=options)
                     driver.set_page_load_timeout(60)
+
+                    # Navegar a dominio correcto según URL
+                    base_domain = "https://www.tripadvisor.es" if "tripadvisor.es" in url else "https://www.tripadvisor.com"
+                    driver.get(base_domain)
+                    time.sleep(random.uniform(3, 5))
 
                     driver.get(USER_AGENTS[0].split('/')[2])  # Navegar a dominio base
                     if load_cookies(driver):
@@ -1666,7 +1717,6 @@ def get_reviews(selector: Selector, region: str, idioma: str, nombre_attr: str, 
                     contributions = 0
                     print(f"   ⚠️ No se pudo extraer contribuciones o localización ({e}).")
                 #if title != "Sin título":
-                # ✅ NUEVO: Agregar análisis de sentimientos AQUÍ (antes de append)
                 sentimiento, score = analizar_sentimientos(title, text)
 
                 reviews_data.append({
@@ -1764,7 +1814,7 @@ def smart_sleep_sync(current_page: int, total_pages_scraped: int, base_delay: fl
     print(f"⏳ Pausa Inteligente: {actual_delay:.1f} segundos...")
     time.sleep(actual_delay)
 
-def main():
+def main(review_limit: int = 100):
 
     """Función principal para ejecutar el scraping de las atracciones."""
     # Inicializar semilla de random una sola vez al inicio
@@ -1796,8 +1846,12 @@ def main():
     # 2. 🧹 LIMPIAR COOKIES ANTIGUAS
     cookies_valid = limpiar_cookies(cookies_file, max_age_days=7)
 
-    DESIRED_COUNT = 100  # Cantidad deseada de reseñas por idioma
+    DESIRED_COUNT = review_limit  # Cantidad deseada de reseñas por idioma
     total_pages_scraped = 0  # Contador global de páginas scrapeadas
+
+    # ✅ NUEVO: Logging del límite
+    print(f"📊 Límite de opiniones por atracción: {DESIRED_COUNT}")
+    log_to_gui(f"📊 Límite configurado: {DESIRED_COUNT} opiniones por atracción (por idioma)", "INFO")
 
     # Preparar WebDriver
     options = create_chrome_options(USER_AGENTS)
@@ -1889,7 +1943,7 @@ def main():
                         print("✅ Driver anterior cerrado correctamente")
                     except:
                         print("⚠️ Error al cerrar driver anterior")
-                # ✅ NUEVO: Pausa con notificación a la GUI
+                # Pausa con notificación a la GUI
                 seconds_time = random.uniform(5, 10)
                 
                 update_progress(
@@ -1922,7 +1976,7 @@ def main():
             time.sleep(large_wait)
 
             try:
-                # ✅ NUEVO: Verificar antes de scrapear inglés
+                # Verificar antes de scrapear inglés
                 if should_stop_scraping():
                     log_to_gui("⏹️ Scraping detenido antes de inglés", "WARNING")
                     break
@@ -1953,7 +2007,7 @@ def main():
                 if not reviews_en: # <-- Se activa si la lista está vacía (0 reseñas)
                     print(f"⚠️ No se encontraron reseñas en inglés para {attr_name}.")
 
-                # ✅ NUEVO: Verificar antes de scrapear español
+                #Verificar antes de scrapear español
                 if should_stop_scraping():
                     log_to_gui("⏹️ Scraping detenido antes de español", "WARNING")
                     break

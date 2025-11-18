@@ -8,9 +8,12 @@ import random
 import time
 import undetected_chromedriver as uc
 
-from src.gui_scraper import update_progress
+from src.scrapers.reviewScraper import normalize_text_for_comparison
+from src.config.paths import COOKIES_FILE
 
-# ✅ AGREGAR RAÍZ AL PATH (sube 2 niveles desde src/scrapers/)
+from src.gui_scraper import update_region_progress
+
+# RAÍZ AL PATH (sube 2 niveles desde src/scrapers/)
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
@@ -31,6 +34,106 @@ except (ImportError, AttributeError):
     def log_to_gui(msg, level="INFO"):
         print(msg)  # Fallback a print si no hay GUI
     def should_stop_scraping():
+        return False
+    
+def save_cookies(driver, path=None):
+    """Guarda las cookies actuales del navegador en un archivo JSON."""
+    cookies = driver.get_cookies()
+    if path is None:
+        path = COOKIES_FILE
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(cookies, f, indent=2)
+        print(f"💾 Cookies guardadas en {path}")
+        log_to_gui(f"💾 Cookies guardadas", "SUCCESS")
+    except Exception as e:
+        print(f"❌ Error al guardar cookies: {e}")
+
+def load_cookies(driver, path=None):
+    """Carga cookies guardadas si existen."""
+    if path is None:
+        path = COOKIES_FILE
+
+    try:
+        if not os.path.exists(path):
+            print("⚠️ No hay cookies guardadas.")
+            return False
+    
+        with open(path, "r", encoding="utf-8") as f:
+            cookies = json.load(f)
+
+        current_domain = driver.current_url.split("/")[2]
+
+        for cookie in cookies:
+            try:
+                # Limpiar campos problemáticos
+                if "expiry" in cookie:
+                    del cookie["expiry"]
+                if "sameSite" in cookie:
+                    del cookie["sameSite"]
+                # Asegurarse que el dominio coincide
+                if "domain" in cookie:
+                    cookie_domain = cookie["domain"].lstrip(".")
+                    if not current_domain.endswith(cookie_domain):
+                        continue
+                driver.add_cookie(cookie)
+            except Exception as e:
+                print(f"   ⚠️ No se pudo cargar cookie: {e}")
+                continue
+        
+        print(f"🍪 Cookies cargadas desde {path}")
+        log_to_gui(f"🍪 Cookies cargadas", "SUCCESS")
+        return True
+    except Exception as e:
+        print(f"❌ Error al cargar cookies: {e}")
+        return False
+    
+def limpiar_cookies(cookies_file: str, max_age_days: int = 7) -> bool:
+    """
+    Gestiona las cookies guardadas de forma inteligente.
+    Retorna True si las cookies son válidas, False si se eliminaron/no existen.
+    """
+    if cookies_file is None:
+        cookies_file = COOKIES_FILE
+    try:
+        if not os.path.exists(cookies_file):
+            print("🍪 No hay cookies previas, se crearán nuevas.")
+            return False
+        
+        # Verificar edad del archivo
+        age_days = (time.time() - os.path.getmtime(cookies_file)) / 86400
+        
+        # Verificar si el archivo está corrupto o vacío
+        try:
+            with open(cookies_file, "r", encoding="utf-8") as f:
+                cookies_data = json.load(f)
+                
+            if not isinstance(cookies_data, list) or len(cookies_data) == 0:
+                print("⚠️ Archivo de cookies inválido, eliminando...")
+                os.remove(cookies_file)
+                return False
+                
+        except json.JSONDecodeError:
+            print("⚠️ Archivo de cookies corrupto, eliminando...")
+            try:
+                os.remove(cookies_file)
+            except:
+                pass
+            return False
+        # Decisión basada en edad
+        if age_days > max_age_days:
+            try:
+                os.remove(cookies_file)
+                print(f"🧹 Cookies antiguas eliminadas (edad: {age_days:.1f} días)")
+            except:
+                pass
+            return False
+        else:
+            print(f"🍪 Cookies recientes conservadas (edad: {age_days:.1f} días)")
+            return True
+            
+    except Exception as e:
+        print(f"⚠️ Error al gestionar cookies: {e}")
         return False
 
 def get_html(driver: uc.Chrome, url: str) -> str:
@@ -181,13 +284,94 @@ def save_to_csv(attractions: list, filename: str):
             else:
                 print(f"⏭️ Saltado (ya estaba): {a['nombre']}")
 
-def scrape_and_save(driver: uc.Chrome, region_data: dict, output_file: str, domain: str):
+def check_for_block(selector: Selector, region_name: str):
+    """Verifica si la página ha sido bloqueada o redirigida."""
+    h1_title = selector.xpath('//h1[contains(@class, "biGQs")]//text()').get()
+    if h1_title:
+        h1_title = h1_title.strip()
+        h1_normalized = normalize_text_for_comparison(h1_title)
+        region_normalized = normalize_text_for_comparison(region_name)
+        if region_normalized not in h1_normalized:
+            print(f"❌ ALERTA: El título H1 '{h1_title}' no coincide con la región '{region_name}'. Posible bloqueo o redirección.")
+            log_to_gui(f"❌ ALERTA: Posible bloqueo o redirección.", "ERROR")
+            return True
+        return False
+    else:
+        print("❌ ALERTA: No se encontró el título H1 en la página. Posible bloqueo.")
+        return True
+    
+def handle_block(driver: uc.Chrome, region_name: str, limite: int):
+    """Maneja el bloqueo cerrando y reiniciando el driver."""
+    print("🔄 Reiniciando el navegador para intentar evitar el bloqueo...")
+    log_to_gui("🔄 Reiniciando el navegador para intentar evitar el bloqueo...", "INFO")
+
+    try:
+        save_cookies(driver)
+        log_to_gui("💾 Cookies guardadas antes de reiniciar.", "SUCCESS")
+    except Exception as e:
+        print(f"❌ Error al guardar cookies antes de reiniciar: {e}")
+
+    try:
+        driver.quit()
+    except Exception as e:
+        print(f"❌ Error al cerrar el navegador: {e}")
+    
+    # 4. Pausa LARGA (2-3 minutos)
+    wait_time = random.uniform(120, 180)  # segundos
+    print(f"⏳ Esperando {wait_time/60:.1f} minutos para evadir bloqueo...")
+    log_to_gui(f"⏳ Esperando {wait_time/60:.1f} minutos para evadir bloqueo...", "INFO")
+
+    # Actualizar el cuadro de región con mensaje de espera
+    update_region_progress(
+        region_name=region_name,
+        current_count=0,
+        total_count=limite,
+        status="waiting"  # ← Nuevo estado
+    )
+    
+    from src.gui_scraper import update_progress
+    update_progress(
+        current=0,
+        total=1,
+        phase=f"Esperando para evadir bloqueo ({wait_time/60:.1f} min)"
+    )
+    time.sleep(wait_time)
+
+    # Reiniciar el driver
+    options = uc.ChromeOptions()
+
+    # ✅ Rotación de User-Agent aleatorio
+    user_agents = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36"
+    ]
+    options.add_argument(f'--user-agent={random.choice(user_agents)}')
+    options.add_argument('--disable-blink-features=AutomationControlled')
+    
+    # options.add_argument('--headless')  # Opcional: modo headless
+    try:
+        new_driver = uc.Chrome(options=options, version_main=None)  # ✅ Auto-detectar versión
+
+        new_driver.get("https://www.tripadvisor.com")
+        time.sleep(random.uniform(3, 6))
+        if load_cookies(new_driver):
+            new_driver.refresh()
+            time.sleep(random.uniform(3, 6))
+        print("✅ Nuevo navegador iniciado correctamente")
+        log_to_gui("✅ Nuevo navegador iniciado correctamente", "SUCCESS")
+        return new_driver
+    except Exception as e:
+        print(f"❌ Error al reiniciar navegador: {e}")
+        log_to_gui(f"❌ Error al reiniciar navegador: {e}", "ERROR")
+        raise
+
+def scrape_and_save(driver: uc.Chrome, region_data: dict, output_file: str, domain: str, limite: int = 60):
     """Scrapea las atracciones de una URL y las guarda en un CSV."""
     
     region_name = region_data["nombre"]
     base_url = region_data["url"]
     all_attractions = []
-    limite = 60  # Límite de atracciones por región
 
     for offset in range(0, limite, 30):
         paged_url = re.sub(r'oa\d+', f'oa{offset}', base_url)
@@ -197,17 +381,28 @@ def scrape_and_save(driver: uc.Chrome, region_data: dict, output_file: str, doma
 
         time.sleep(random.uniform(5.0, 8.0)) 
         html = get_html(driver, paged_url)
-        if not html:
-            # Si Selenium falla por Captcha, detenemos la región actual
-            print(f"🚨 Deteniendo el scraping en {region_name} debido a un error.")
-            break 
 
         selector = Selector(html)
+
+        if check_for_block(selector, region_name) or not html:
+            print(f"❌ Deteniendo el scrapeo para {region_name} debido a bloqueo o error de carga.")
+            log_to_gui(f"❌ Deteniendo el scrapeo para {region_name} debido a bloqueo o error de carga.", "ERROR")
+            driver = handle_block(driver, region_name, limite)
+            print("🔄 Reintentando la página después de manejar el bloqueo...")
+            update_region_progress(region_name, len(all_attractions), limite, "retrying")
+            html = get_html(driver, paged_url)
+            selector = Selector(html)
+            # Si sigue fallando, saltar esta región
+            if check_for_block(selector, region_name) or not html:
+                print(f"❌ Bloqueo persistente. Saltando región {region_name}.")
+                log_to_gui(f"❌ Bloqueo persistente. Saltando región {region_name}.", "ERROR")
+                break
+
         attraction_cards = selector.xpath('//article[contains(@class, "GTuVU")]')
         print(f"🔎 Encontradas {len(attraction_cards)} tarjetas en esta página")
 
         # 💡 LÓGICA DE DETENCIÓN: Si no hay tarjetas, es la última página.
-        if not attraction_cards and offset > 0:
+        if not attraction_cards:
             print(f"✅ No se encontraron más tarjetas en {region_name} (offset {offset}). Fin de la región.")
             break
         
@@ -217,9 +412,13 @@ def scrape_and_save(driver: uc.Chrome, region_data: dict, output_file: str, doma
         attractions = [a for a in attractions if a]
         all_attractions.extend(attractions)
 
-        # 💡 LÍMITE DE 60: Aunque el bucle solo va hasta 60, esta es una doble seguridad.
-        if len(all_attractions) >= 60:
-            print(f"🛑 Alcanzado el límite de 60 atracciones para {region_name}.")
+        # Actualizar progreso con contador en tiempo real
+        update_region_progress(region_name, len(all_attractions), limite, "searching")
+        # LOG PARA DEBUG
+        print(f"📊 Total acumulado: {len(all_attractions)}/{limite}")
+
+        if len(all_attractions) >= limite:
+            print(f"🛑 Alcanzado el límite de {limite} atracciones para {region_name}.")
             break
 
     # Eliminar duplicados dentro de la misma región
@@ -232,11 +431,15 @@ def scrape_and_save(driver: uc.Chrome, region_data: dict, output_file: str, doma
     print(f"\nSe encontraron {len(final_attractions)} atracciones en total para {region_name}:")
     save_to_csv(final_attractions, output_file)
 
+    # ✅ Marcar como completada con el total final
+    update_region_progress(region_name, len(final_attractions), limite, "completed")
+
     for attraction in final_attractions:
         print(f" - {attraction['posicion']}. {attraction['nombre']} ({attraction['tipo_lugar']})")
         print(f"   URL: {attraction['url']}")
         print(f"   Rating: {attraction['rating']} de 5 | Reseñas: {attraction['cantidad_reseñas']}")
         print("-" * 20)
+    return driver
 
 def load_regions(filename: str) -> list:
     """Carga la lista de regiones desde un archivo JSON."""
@@ -250,7 +453,7 @@ def load_regions(filename: str) -> list:
         print(f"🚨 ERROR: El archivo {filename} no es un JSON válido.")
         return []
 
-def main():
+def main(limit: int = 60):
     """Función principal para ejecutar el scraping de las atracciones."""
     # URL base para construir URLs completas
     domain_base = "https://www.tripadvisor.com"
@@ -279,6 +482,13 @@ def main():
     if not regions:
         print("🚨 No hay regiones para procesar. Saliendo.")
         return
+    
+    # ✅ NUEVO: Logging del límite
+    print(f"📊 Límite de atracciones por región: {limit}")
+    log_to_gui(f"📊 Límite configurado: {limit} atracciones por región", "INFO")
+
+    cookies_valid = limpiar_cookies(COOKIES_FILE, max_age_days=7)
+
     # 1. 💡 INICIALIZACIÓN ÚNICA DEL DRIVER
     options = uc.ChromeOptions()
     # Opcional: Descomentar para evitar que se abran las ventanas de Chrome.
@@ -291,18 +501,39 @@ def main():
         driver = uc.Chrome(options=options)
         print(f"✅ WebDriver iniciado. Procesando {len(regions)} regiones.")
 
+        # ✅ NUEVO: Navegar a página principal y cargar cookies
+        driver.get("https://www.tripadvisor.com")
+        time.sleep(random.uniform(4, 6))
+
+        if cookies_valid:
+            if load_cookies(driver):
+                driver.refresh()
+                time.sleep(random.uniform(3, 6))
+            print("✅ Sesión iniciada con cookies existentes")
+        else:
+            print("🆕 Iniciando con sesión limpia (sin cookies)")
+
         for i, region in enumerate(regions):
             if should_stop_scraping():  # ← AGREGAR ESTO
                 log_to_gui("⏹️ Scraping detenido por el usuario", "WARNING")
                 break
 
             print("="*60)
-            #print(f"🚀 INICIANDO SCRAPING ({i+1}/{len(regions)}): {region['nombre']}")
+            print(f"🚀 INICIANDO SCRAPING ({i+1}/{len(regions)}): {region['nombre']}")
             log_to_gui(f"🚀 INICIANDO SCRAPING ({i+1}/{len(regions)}): {region['nombre']}", "PROGRESS")
             from src.gui_scraper import update_progress
             update_progress(i+1, len(regions), f"Región: {region['nombre']}")
+
+            # Inicializar progreso de la región
+            update_region_progress(region['nombre'], 0, limit, "searching")
+
             # 3. Llamar a la función de scrapeo con los datos de la región
-            scrape_and_save(driver, region, output_file_base, domain_base)
+            driver = scrape_and_save(driver, region, output_file_base, domain_base, limite=limit)
+
+            try:
+                save_cookies(driver)
+            except Exception as e:
+                print(f"⚠️ No se pudieron guardar cookies: {e}")
             
             # 4. Pausa aleatoria APROPIADA (larga) entre regiones para simular actividad humana
             if i < len(regions) - 1:

@@ -9,12 +9,12 @@ import time
 from datetime import datetime
 import json
 
-# ✅ AGREGAR RAÍZ DEL PROYECTO AL PATH (sube 1 nivel desde src/)
+# RAÍZ DEL PROYECTO AL PATH (sube 1 nivel desde src/)
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-# ✅ IMPORTAR RUTAS CENTRALIZADAS
+# IMPORTAR RUTAS CENTRALIZADAS
 from src.config.paths import (
     CONFIG_DIR,
     DATA_RAW_DIR,
@@ -82,6 +82,32 @@ def should_stop_scraping():
     Lee un archivo flag en lugar de threading.Event
     """
     return os.path.exists(STOP_FILE)
+
+def update_region_progress(region_name, current_count, total_count, status="searching"):
+    """
+    Actualiza el progreso de scraping de una región específica.
+    
+    Args:
+        region_name: Nombre de la región
+        current_count: Cantidad actual de atracciones encontradas
+        total_count: Total esperado
+        status: 'searching' o 'completed'
+    """
+    try:
+        progress_file = os.path.join(DATA_LOGS_DIR, "region_progress.json")
+        
+        progress_data = {
+            "region": region_name,
+            "current": current_count,
+            "total": total_count,
+            "status": status,
+            "percentage": (current_count / total_count * 100) if total_count > 0 else 0
+        }
+        
+        with open(progress_file, "w", encoding="utf-8") as f:
+            json.dump(progress_data, f)
+    except Exception:
+        pass
 
 def update_progress(current, total, phase=""):
     """
@@ -238,6 +264,8 @@ if 'last_update' not in st.session_state:
     st.session_state.last_update = datetime.now()
 if 'attraction_limit' not in st.session_state:
     st.session_state.attraction_limit = 60
+if 'review_limit' not in st.session_state:  # ← NUEVO
+    st.session_state.review_limit = 100
 if 'selected_region' not in st.session_state:
     st.session_state.selected_region = "Todas"
 if 'selected_attraction' not in st.session_state:
@@ -295,6 +323,17 @@ def get_regions_status(attractions_df):
     )
     
     return region_counts
+
+def get_region_progress():
+    """Lee el progreso actual de la región"""
+    progress_file = os.path.join(DATA_LOGS_DIR, "region_progress.json")
+    if os.path.exists(progress_file):
+        try:
+            with open(progress_file, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except:
+            pass
+    return None
 
 def get_sentiment_stats(df):
     """Calcula estadísticas de sentimientos (sin filtro de región, ya se pasa filtrado)"""
@@ -488,14 +527,18 @@ def download_csv(df, filename):
     """Genera CSV para descarga"""
     return df.to_csv(index=False).encode('utf-8')
 
-def run_region_scraper():
+def run_region_scraper(limit):
     """Ejecuta el scraper de regiones"""
     log_to_gui("🚀 Iniciando scraper de regiones...", "INFO")
     
     try:
-        # Importar aquí para evitar import circular
+        print(f"🔍 DEBUG GUI: Límite desde session_state = {limit}")
+        print(f"🔍 DEBUG GUI: Tipo de dato = {type(limit)}")
+        log_to_gui(f"🔍 DEBUG: Enviando límite = {limit}", "INFO")
+
         import src.scrapers.ScraperRegion as ScraperRegion
-        ScraperRegion.main()
+        print(f"🔍 DEBUG GUI: Llamando a main(limit={limit})")
+        ScraperRegion.main(limit=limit)
         log_to_gui("✅ Scraper de regiones completado exitosamente", "SUCCESS")
     except Exception as e:
         log_to_gui(f"❌ Error: {str(e)}", "ERROR")
@@ -503,7 +546,7 @@ def run_region_scraper():
         st.session_state.region_running = False
         st.session_state.last_update = datetime.now()
 
-def run_review_scraper():
+def run_review_scraper(limit):
     """Ejecuta el scraper de opiniones"""
     if not os.path.exists(ATTRACTIONS_FILE):
         log_to_gui("❌ Error: Primero debes ejecutar el scraper de regiones", "ERROR")
@@ -514,7 +557,7 @@ def run_review_scraper():
     try:
         # Importar aquí para evitar import circular
         import src.scrapers.reviewScraper as reviewScraper
-        reviewScraper.main()
+        reviewScraper.main(review_limit=limit)
         log_to_gui("✅ Scraper de opiniones completado exitosamente", "SUCCESS")
     except Exception as e:
         log_to_gui(f"❌ Error: {str(e)}", "ERROR")
@@ -577,29 +620,49 @@ with scraper_col1:
         "Límite de atracciones por región",
         min_value=10,
         max_value=500,
-        value=60,
+        value=st.session_state.attraction_limit,
         step=10,
-        help="Cusco tiene más de 4000 atracciones. Recomendado: 60"
+        help="Cusco tiene más de 4000 atracciones.",
+        key="limit_input"
     )
-    st.session_state.attraction_limit = limit_input
+
+    # Solo actualizar si cambió
+    if limit_input != st.session_state.attraction_limit:
+        st.session_state.attraction_limit = limit_input
+        log_to_gui(f"📊 Límite cambiado a: {limit_input} atracciones", "INFO")
     
     if st.session_state.region_running:
         progress_data = get_progress()
+        region_progress = get_region_progress()  # Progreso específico de la región actual
         
         if progress_data:
-            # ✅ NUEVO: Detectar si es una pausa de mantenimiento
-            is_waiting = "Esperando" in progress_data['phase']
-            
-            # Mostrar atracción actual con estilo dinámico
-            if is_waiting:
-                st.warning(f"⏸️ {progress_data['phase']}")  # Amarillo/naranja
+            # Mostrar región actual con progreso específico
+            if region_progress:
+                current = region_progress['current']
+                total = region_progress['total']
+                status = region_progress['status']
+                region_name = region_progress['region']
+                
+                # Cambiar color según estado
+                if status == "completed":
+                    st.success(f"✅ Región: {region_name} ({current}/{total} atracciones)")
+                elif status == "waiting":
+                    wait_msg = progress_data.get('phase', 'Esperando para evadir bloqueo...')
+                    st.warning(f"⏸️ {region_name}: {wait_msg}")
+                else: # searching
+                    st.info(f"📊 Región: {region_name} ({current}/{total} atracciones)")
             else:
-                st.info(f"📊 {progress_data['phase']}")  # Azul normal
+                is_waiting = "Esperando" in progress_data['phase']
+                
+                # Mostrar atracción actual con estilo dinámico
+                if is_waiting:
+                    st.warning(f"⏸️ {progress_data['phase']}")  # Amarillo/naranja
+                else:
+                    st.info(f"📊 {progress_data['phase']}")  # Azul normal
         
-            # Barra de progreso (ocultar si está esperando)
-            if not is_waiting:
-                st.progress(progress_data['percentage'] / 100)
-                st.caption(f"📈 {progress_data['current']} de {progress_data['total']} atracciones")
+            # Barra de progreso general (regiones)
+            st.progress(progress_data['percentage'] / 100)
+            st.caption(f"📈 {progress_data['current']} de {progress_data['total']} regiones")
         else:
             st.warning("📊 Scraper en ejecución...")
             st.progress(1.0)
@@ -609,6 +672,12 @@ with scraper_col1:
                 f.write("STOP")
             log_to_gui("⏹️ Señal de detención enviada", "WARNING")
             st.session_state.region_running = False
+
+            # Limpiar archivo de progreso de región
+            region_progress_file = os.path.join(DATA_LOGS_DIR, "region_progress.json")
+            if os.path.exists(region_progress_file):
+                os.remove(region_progress_file)
+            
             time.sleep(1)
             st.rerun()
     else:
@@ -619,9 +688,22 @@ with scraper_col1:
                 os.remove(STOP_FILE)
             if os.path.exists(PROGRESS_FILE):
                 os.remove(PROGRESS_FILE)
+
+            # Limpiar progreso de región anterior
+            region_progress_file = os.path.join(DATA_LOGS_DIR, "region_progress.json")
+            if os.path.exists(region_progress_file):
+                os.remove(region_progress_file)
             
             st.session_state.region_running = True
-            thread = threading.Thread(target=run_region_scraper, daemon=True)
+
+            current_limit = st.session_state.attraction_limit
+            log_to_gui(f"📊 Iniciando con límite: {current_limit} atracciones", "INFO")
+
+            thread = threading.Thread(
+                target=run_region_scraper, 
+                args=(current_limit,), 
+                daemon=True
+            )
             thread.start()
             time.sleep(0.5)
             st.rerun()
@@ -643,8 +725,21 @@ with scraper_col1:
 # COLUMNA 2: Scraper de Opiniones
 with scraper_col2:
     st.markdown("#### 💬 Scraper de Opiniones")
-    st.markdown(" ")  # Espacio para alinear con el input de la otra columna
-    st.markdown(" ")
+
+    review_limit_input = st.number_input(
+        "Límite de opiniones por atracción",
+        min_value=10,
+        max_value=500,
+        value=st.session_state.review_limit,
+        step=10,
+        help="Cantidad de opiniones a recolectar por atracción (por idioma).",
+        key="review_limit_input"
+    )
+
+    # Solo actualizar si cambió
+    if review_limit_input != st.session_state.review_limit:
+        st.session_state.review_limit = review_limit_input
+        log_to_gui(f"📊 Límite de opiniones cambiado a: {review_limit_input}", "INFO")
     
     if st.session_state.review_running:
         progress_data = get_progress()
@@ -706,7 +801,13 @@ with scraper_col2:
                 os.remove(LANGUAGE_STATUS_FILE)
                 
             st.session_state.review_running = True
-            thread = threading.Thread(target=run_review_scraper, daemon=True)
+            current_review_limit = st.session_state.review_limit
+            log_to_gui(f"📊 Iniciando con límite: {current_review_limit} opiniones por atracción", "INFO")
+            thread = threading.Thread(
+                target=run_review_scraper, 
+                args=(current_review_limit,), 
+                daemon=True
+            )
             thread.start()
             time.sleep(0.5)
             st.rerun()
